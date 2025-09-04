@@ -2,7 +2,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 SHEET_ID = "1NJFQ5E1eEpaTc5jfQysNXOVVXHQWBfe5f2RgoqmL3f0"
-SERVICE_ACCOUNT_FILE = "D:/adk-python/contributing/samples/fb_marketing_agent/service.json"
+# SERVICE_ACCOUNT_FILE = "D:/adk-python/contributing/samples/fb_marketing_agent/service.json"
 def get_gsheet_client():
     creds = Credentials.from_service_account_file(
         SERVICE_ACCOUNT_FILE,

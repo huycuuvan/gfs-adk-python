@@ -1,50 +1,124 @@
 """
 Module này chứa các tool được triển khai cho agent Famarex.
-Mỗi hàm tương ứng với một tool được định nghĩa trong system prompt.
+Nó gọi các hàm từ data_reader để tương tác với database.
 """
 import json
+import os
+import uuid
 from typing import Optional
-from datetime import datetime, timedelta
-import pandas as pd
-
-# Import các hàm đọc dữ liệu chuyên dụng từ data_reader
+import facebook
+import vertexai
+from vertexai.vision_models import ImageGenerationModel
+from google.cloud import storage
+from google.oauth2.service_account import Credentials
+# Import các hàm đọc/ghi dữ liệu từ data_reader
 from .data_reader import (
     read_business_metric,
     read_page_info,
     read_fb_content_plan,
-    read_fb_page_metric_by_date_range,
-    read_fb_post_metric_by_postid_date_range
+    read_page_metrics_by_range,
+    read_post_metrics_by_range,
+    update_db_task,
+    write_content_plan
 )
-# Import các thư viện cần thiết cho tool gen_image
-import vertexai
-from vertexai.vision_models import ImageGenerationModel
-import uuid
-import os
 
-# --- CẤU HÌNH CHO CÁC TOOL ---
-# Các biến này sẽ được đọc từ file .env của bạn
+# --- CẤU HÌNH ---
 GOOGLE_CLOUD_PROJECT = os.getenv("GOOGLE_CLOUD_PROJECT")
 GOOGLE_CLOUD_LOCATION = os.getenv("GOOGLE_CLOUD_LOCATION")
+FACEBOOK_PAGE_ID = os.getenv("FACEBOOK_PAGE_ID", "701008376421587")
+FACEBOOK_ACCESS_TOKEN = os.getenv("FACEBOOK_ACCESS_TOKEN")
+GCS_BUCKET_NAME = os.getenv("GCS_BUCKET_NAME")
+SERVICE_ACCOUNT_FILE = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
 
 # --- TOOLS SÁNG TẠO VÀ QUẢN LÝ NỘI DUNG ---
+# --- HÀM TRỢ GIÚP UPLOAD LÊN GCS ---
 
-# def create_content_plan(business_info_json: str, page_info_json: str) -> str:
-#     """Create content plan based on user input and provided business/page info."""
-#     print("LOG: Tool 'create_content_plan' đang được gọi với dữ liệu kinh doanh và thông tin trang.")
-#     # TODO: Đây là nơi bạn sẽ gọi đến một LLM khác với prompt chi tiết
-#     # để tạo ra một kế hoạch nội dung thực sự dựa trên dữ liệu đầu vào.
-    
-#     # Dữ liệu giả lập dựa trên cấu trúc yêu cầu
-#     return (
-#         "date|channel|channel_id|title|description\n"
-#         "2025-09-01|Superb Fanpage|111|Chào tháng 9|Dựa trên business metric, bài viết cần đạt 500 engagement.\n"
-#         "2025-09-03|Superb Fanpage|111|Sản phẩm mới|Dựa trên business metric, bài viết cần đạt 10000 impressions."
-#     )
+def _upload_to_gcs(source_file_path: str, destination_blob_name: str) -> Optional[str]:
+    """Tải một file lên Google Cloud Storage và trả về URL công khai."""
+    if not GCS_BUCKET_NAME:
+        return "Lỗi: GCS_BUCKET_NAME chưa được thiết lập trong file .env."
+    try:
+        credentials = Credentials.from_service_account_file(SERVICE_ACCOUNT_FILE)
+        storage_client = storage.Client(credentials=credentials)
+        bucket = storage_client.bucket(GCS_BUCKET_NAME)
+        blob = bucket.blob(destination_blob_name)
 
+        blob.upload_from_filename(source_file_path)
+        
+        # Cấp quyền đọc công khai cho file
+        blob.make_public()
+
+        print(f"LOG: Đã tải file {source_file_path} lên GCS thành công.")
+        return blob.public_url
+    except Exception as e:
+        print(f"LỖI khi tải file lên GCS: {e}")
+        return None
 def gen_image(prompt: str) -> str:
+    """
+    Tạo một hình ảnh, tải nó lên Cloud Storage, và trả về URL công khai.
+    """
+    print(f"LOG: Tool 'gen_image' được gọi với prompt: '{prompt}'")
+    try:
+        vertexai.init(project=GOOGLE_CLOUD_PROJECT, location=GOOGLE_CLOUD_LOCATION)
+        model = ImageGenerationModel.from_pretrained("imagegeneration@006")
+        response = model.generate_images(prompt=prompt, number_of_images=1)
+        generated_image = response.images[0]
+        
+        output_dir = "generated_images"
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+            
+        file_name = f"{uuid.uuid4()}.png"
+        local_file_path = os.path.abspath(os.path.join(output_dir, file_name))
+        
+        # SỬA LỖI: Thêm include_generation_parameters=False để không cần thư viện PIL
+        generated_image.save(location=local_file_path, include_generation_parameters=False)
+        print(f"LOG: Đã lưu ảnh tạm thời tại: {local_file_path}")
+
+        # Tải file lên GCS để lấy URL công khai
+        public_url = _upload_to_gcs(local_file_path, file_name)
+
+        if public_url:
+            return f"Đã tạo ảnh thành công. URL công khai là: {public_url}"
+        else:
+            return "Lỗi: Đã tạo ảnh nhưng không thể tải lên Cloud Storage."
+
+    except Exception as e:
+        return f"Rất tiếc, tôi không thể tạo ảnh: {e}"
+    """
+    Tạo một hình ảnh, tải nó lên Cloud Storage, và trả về URL công khai.
+    """
+    print(f"LOG: Tool 'gen_image' được gọi với prompt: '{prompt}'")
+    try:
+        vertexai.init(project=GOOGLE_CLOUD_PROJECT, location=GOOGLE_CLOUD_LOCATION)
+        model = ImageGenerationModel.from_pretrained("imagegeneration@006")
+        response = model.generate_images(prompt=prompt, number_of_images=1)
+        generated_image = response.images[0]
+        
+        output_dir = "generated_images"
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+            
+        file_name = f"{uuid.uuid4()}.png"
+        local_file_path = os.path.abspath(os.path.join(output_dir, file_name))
+        
+        generated_image.save(location=local_file_path)
+        print(f"LOG: Đã lưu ảnh tạm thời tại: {local_file_path}")
+
+        # Tải file lên GCS để lấy URL công khai
+        public_url = _upload_to_gcs(local_file_path, file_name)
+
+        if public_url:
+            return f"Đã tạo ảnh thành công. URL công khai là: {public_url}"
+        else:
+            return "Lỗi: Đã tạo ảnh nhưng không thể tải lên Cloud Storage."
+
+    except Exception as e:
+        return f"Rất tiếc, tôi không thể tạo ảnh: {e}"
     """Gen image by prompt"""
     print(f"LOG: Tool 'gen_image' được gọi với prompt: '{prompt}'")
     try:
+        # Giả sử bạn đã cấu hình xác thực mặc định (ADC) hoặc sẽ thêm logic credentials
         vertexai.init(project=GOOGLE_CLOUD_PROJECT, location=GOOGLE_CLOUD_LOCATION)
         model = ImageGenerationModel.from_pretrained("imagegeneration@006")
         response = model.generate_images(prompt=prompt, number_of_images=1)
@@ -61,92 +135,112 @@ def gen_image(prompt: str) -> str:
 
 def insert_content_plan(content_plan_text: str) -> str:
     """Parse data to DB structure and Insert content plan to DB"""
-    print("LOG: Tool 'insert_content_plan' được gọi.")
-    # TODO: Triển khai logic ghi `content_plan_text` vào Google Sheets/DB.
-    return "success"
+    print("LOG: Tool 'insert_content_plan' đang gọi đến data_reader.")
+    
+    inserted_count, errors = write_content_plan(content_plan_text)
+            
+    if errors:
+        error_summary = "\n".join(errors)
+        return f"fail: Đã xảy ra lỗi. {inserted_count} dòng đã được thêm.\nLỗi:\n{error_summary}"
+
+    return f"success: Đã thêm thành công {inserted_count} mục vào kế hoạch."
 
 def publish_post_to_fb(channel_id: str, content: str, media_url: Optional[str] = None) -> str:
-    """Call to publish post on FB page"""
+    """Đăng một bài viết lên trang Facebook được chỉ định."""
     print(f"LOG: Tool 'publish_post_to_fb' đang đăng bài lên kênh {channel_id}.")
-    # TODO: Triển khai logic gọi Facebook Graph API.
-    return "success"
+    
+    if not FACEBOOK_ACCESS_TOKEN:
+        return "Lỗi: FACEBOOK_ACCESS_TOKEN chưa được thiết lập trong file .env."
+
+    try:
+        # Khởi tạo đối tượng Graph API
+        graph = facebook.GraphAPI(access_token=FACEBOOK_ACCESS_TOKEN)
+
+        post_data = {'message': content}
+        
+        # API endpoint để đăng bài
+        # Nếu có media_url, dùng endpoint /photos, nếu không, dùng /feed
+        if media_url:
+            # Giả sử media_url là một đường dẫn online có thể truy cập
+            endpoint = f'{channel_id}/photos'
+            post_data['url'] = media_url
+        else:
+            endpoint = f'{channel_id}/feed'
+
+        # Thực hiện đăng bài
+        post_result = graph.put_object(
+            parent_object=endpoint,
+            connection_name=None,
+            **post_data
+        )
+        
+        post_id = post_result.get('id') or post_result.get('post_id')
+        print(f"LOG: Đăng bài thành công! Post ID: {post_id}")
+        return f"success: Đã đăng bài thành công. Post ID là: {post_id}"
+
+    except facebook.GraphAPIError as e:
+        print(f"LỖI GraphAPI: {e}")
+        return f"fail: Đã xảy ra lỗi khi đăng bài lên Facebook: {e.message}"
+    except Exception as e:
+        print(f"LỖI KHÁC: {e}")
+        return f"fail: Đã xảy ra một lỗi không xác định: {e}"
 
 # --- TOOLS TRUY VẤN DỮ LIỆU ---
 
 def get_business_metric() -> str:
-    """Lấy các chỉ số kinh doanh cốt lõi từ Google Sheets."""
+    """Lấy các chỉ số kinh doanh cốt lõi từ database."""
     print("LOG: Tool 'get_business_metric' được gọi.")
-    business_data = read_business_metric()
-    if isinstance(business_data, str):
-        return business_data # Trả về lỗi
-    return json.dumps(business_data, indent=2, ensure_ascii=False)
+    data = read_business_metric()
+    if isinstance(data, str): return data
+    return json.dumps(data, indent=2, default=str)
 
 def check_page_info() -> str:
-    """Call to check page info"""
+    """Call to check page info from database"""
     print("LOG: Tool 'check_page_info' được gọi.")
-    page_data = read_page_info()
-    if isinstance(page_data, str):
-        return page_data # Trả về lỗi
-    return json.dumps(page_data, indent=2, ensure_ascii=False)
+    data = read_page_info()
+    if isinstance(data, str): return data
+    return json.dumps(data, indent=2, default=str)
 
 def get_tasks_by_date_and_page_id(date: str, channel_id: str) -> str:
-    """Call to get tasks information by date and channel_id"""
+    """Call to get tasks information by date and channel_id from database"""
     print(f"LOG: Tool 'get_tasks_by_date_and_page_id' được gọi cho ngày {date}, kênh {channel_id}.")
-    all_tasks = read_fb_content_plan()
-    if isinstance(all_tasks, str):
-        return all_tasks # Trả về lỗi
-    
-    # Lọc task theo đúng ngày và kênh
-    df = pd.DataFrame(all_tasks)
-    df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
-    
-    # Chuyển channel_id sang chuỗi để so sánh
-    df['channel_id'] = df['channel_id'].astype(str)
+    tasks = read_fb_content_plan(date=date, channel_id=channel_id)
+    if isinstance(tasks, str): return tasks
+    if not tasks: return f"Không có công việc nào cho kênh {channel_id} vào ngày {date}."
+    return json.dumps(tasks, indent=2, default=str)
 
-    matched_tasks = df[(df['date'] == date) & (df['channel_id'] == channel_id)]
-    
-    if matched_tasks.empty:
-        return f"Không có công việc nào cho kênh {channel_id} vào ngày {date}."
-        
-    return matched_tasks.to_json(orient='records', indent=2)
+def get_page_metrics_by_range(start_date: str, end_date: str, channel_id: Optional[str] = None, metric: Optional[str] = None) -> str:
+    """Lấy chỉ số của trang trong một khoảng thời gian."""
+    data = read_page_metrics_by_range(start_date=start_date, end_date=end_date, channel_id=channel_id, metric_name=metric)
+    if isinstance(data, str): return data
+    if not data: return f"Không tìm thấy chỉ số trong khoảng thời gian này."
+    return json.dumps(data, indent=2, default=str)
 
-def get_page_metric_by_date_channel_id_metric(date: str, channel_id: str, metric: str) -> str:
-    """Call to get page metric by date, channel_id, metric"""
-    print(f"LOG: Tool 'get_page_metric' được gọi cho {date}, {channel_id}, {metric}.")
-    all_metrics = read_fb_page_metric_by_date_range()
-    if isinstance(all_metrics, str):
-        return all_metrics
+def get_post_metrics_by_range(start_date: str, end_date: str, post_id: Optional[str] = None, metric: Optional[str] = None) -> str:
+    """Lấy chỉ số của bài đăng trong một khoảng thời gian."""
+    data = read_post_metrics_by_range(start_date=start_date, end_date=end_date, post_id=post_id, metric_name=metric)
+    if isinstance(data, str): return data
+    if not data: return f"Không tìm thấy chỉ số trong khoảng thời gian này."
+    return json.dumps(data, indent=2, default=str)
 
-    df = pd.DataFrame(all_metrics)
-    df['date'] = pd.to_datetime(df['date']).dt.strftime('%Y-%m-%d')
-    df['channel_id'] = df['channel_id'].astype(str)
-
-    matched = df[(df['date'] == date) & (df['channel_id'] == channel_id) & (df['metric'].str.lower() == metric.lower())]
-    
-    if matched.empty:
-        return f"Không tìm thấy chỉ số '{metric}' cho kênh {channel_id} vào ngày {date}."
-    
-    value = matched.iloc[0]['value']
-    return f"Chỉ số '{metric}' của kênh {channel_id} vào ngày {date} là: {value}"
-
-# --- (Các tool khác giữ nguyên dạng mock để bạn hoàn thiện sau) ---
-
-def get_post_metric_by_date_post_id_metric(date: str, post_id: str, metric: str) -> str:
-    """Call to get post metric by date, post_id, metric"""
-    return f"[MOCK] Metric '{metric}' for post {post_id} on {date} is 85."
+# --- TOOLS CẬP NHẬT DỮ LIỆU ---
 
 def update_task_status_by_id(task_id: str, status: str) -> str:
     """Update task information by id"""
-    return "success"
+    error = update_db_task(task_id=task_id, column="status", value=status)
+    return "fail: " + error if error else "success"
 
 def update_task_content_by_id(task_id: str, content: str) -> str:
     """Update task content by id"""
-    return "success"
+    error = update_db_task(task_id=task_id, column="content", value=content)
+    return "fail: " + error if error else "success"
 
 def update_task_media_url_by_id(task_id: str, media_url: str) -> str:
     """Update task media url by id"""
-    return "success"
+    error = update_db_task(task_id=task_id, column="media_url", value=media_url)
+    return "fail: " + error if error else "success"
 
+# --- (Các tool SQL giữ nguyên dạng mock) ---
 def create_sql_base_on_input(text: str) -> str:
     """Call to create SQL based on input"""
     return f"SELECT * FROM mock_table WHERE text LIKE '%{text}%';"
